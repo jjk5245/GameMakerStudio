@@ -27,8 +27,8 @@ Set `WORKSPACE_BACKEND_URL` in `.env.local` to the deployed stack's `WebsiteUrl`
 npm run build
 ```
 
-Vite writes the static site to `frontend/dist/`. The CDK deployment publishes that directory and supplies the production `config.json`.
+The build checks TypeScript before Vite writes the static site to `frontend/dist/`. The CDK deployment publishes that directory and supplies the production `config.json`.
 
 ## Browser smoke test
 
-On Windows with Chrome installed in its default location, run `node .frontend-smoke.mjs` from `frontend/`. The test starts a mocked backend and Vite, then exercises the workspace in headless Chrome.
+On Windows with Chrome installed in its default location, run `npm run test:smoke` from `frontend/`. The test starts a mocked backend and Vite, then exercises the workspace in headless Chrome.

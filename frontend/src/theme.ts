@@ -1,5 +1,14 @@
 import { createTheme, darken, lighten } from '@mui/material/styles';
 
+// Register the workspace-specific surfaces with MUI's theme types.
+declare module '@mui/material/styles' {
+  interface TypeBackground {
+    board: string;
+    boardDropTarget: string;
+    badge: string;
+  }
+}
+
 // Screen colors for Sanzo Wada's palette No. 241.
 const redOrange = '#dd4027';
 const darkMediciBlue = '#547076';

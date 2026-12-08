@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
-import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { ECSClient } from '@aws-sdk/client-ecs';
-import { S3Client } from '@aws-sdk/client-s3';
-import { SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
-import { SFNClient } from '@aws-sdk/client-sfn';
+import type { TestContext } from 'node:test';
+import type { RequestBody } from '../types.ts';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DescribeTaskDefinitionCommand, ECSClient, RegisterTaskDefinitionCommand } from '@aws-sdk/client-ecs';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { CreateSecretCommand, DeleteSecretCommand, GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
+import { SFNClient, StartExecutionCommand } from '@aws-sdk/client-sfn';
 
 process.env.TABLE_NAME = 'workspace';
 process.env.JOB_BUCKET = 'job-bucket';
@@ -18,26 +20,26 @@ process.env.AWS_ACCESS_KEY_ID = 'mock-key';
 process.env.AWS_SECRET_ACCESS_KEY = 'mock-secret';
 
 // Import the handlers after setting the environment their modules read on load.
-const { handler: api } = await import('../api.mjs');
-const { handler: dispatch } = await import('../dispatch.mjs');
-const { handler: worker } = await import('../worker.mjs');
+const { handler: api } = await import('../api.ts');
+const { handler: dispatch } = await import('../dispatch.ts');
+const { handler: worker } = await import('../worker.ts');
 
 const projectId = '00000000-0000-4000-8000-000000000001';
 const ticketId = '00000000-0000-4000-8000-000000000002';
 const requestId = '00000000-0000-4000-8000-000000000003';
-const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
-const appSecret = JSON.stringify({ appId: '1234', installationId: '5678', organization: 'studio', privateKey });
+const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const appSecret = JSON.stringify({ appId: '1234', installationId: '5678', organization: 'studio', privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }) });
 
 /** Supplies fake GitHub App configuration through the deployed secret lookup. */
-function mockGitHubApp(t) {
-  return t.mock.method(SecretsManagerClient.prototype, 'send', async command => {
+function mockGitHubApp(t: TestContext) {
+  return t.mock.method(SecretsManagerClient.prototype, 'send', async (command: GetSecretValueCommand) => {
     assert.equal(command.input.SecretId, 'workspace/github-app');
     return { SecretString: appSecret };
   });
 }
 
 /** Creates an HTTP API v2 event with a verified customer identity. */
-function request(owner, method, path, body) {
+function request(owner: string, method: string, path: string, body?: RequestBody) {
   return {
     rawPath: `/api${path}`, body: JSON.stringify(body),
     requestContext: { http: { method }, authorizer: { jwt: { claims: { sub: owner } } } },
@@ -47,26 +49,26 @@ function request(owner, method, path, body) {
 /** Verifies a project saves GitHub's URL and returns the same project on a repeated submission. */
 test('project creation provisions a private GitHub repository and stores no token', async t => {
   mockGitHubApp(t);
-  let saved;
-  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async command => {
-    if (command.constructor.name === 'PutCommand') {
+  let saved: Record<string, unknown> | undefined;
+  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: GetCommand | PutCommand) => {
+    if (command instanceof PutCommand) {
       saved = command.input.Item;
       return {};
     }
     assert.deepEqual(command.input.Key, { pk: 'USER#alice', sk: `PROJECT#${requestId}` });
     return { Item: saved };
   });
-  const github = t.mock.method(globalThis, 'fetch', async (url, options) => {
-    if (url.endsWith('/access_tokens')) {
+  const github = t.mock.method(globalThis, 'fetch', async (url: Parameters<typeof fetch>[0], options?: RequestInit) => {
+    if (String(url).endsWith('/access_tokens')) {
       assert.equal(url, 'https://api.github.com/app/installations/5678/access_tokens');
-      assert.match(options.headers.Authorization, /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
-      assert.deepEqual(JSON.parse(options.body), { permissions: { administration: 'write' } });
+      assert.match(new Headers(options?.headers).get('Authorization') ?? '', /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
+      assert.deepEqual(JSON.parse(String(options?.body)), { permissions: { administration: 'write' } });
       return Response.json({ token: 'github-create-token' }, { status: 201 });
     }
     assert.equal(url, 'https://api.github.com/orgs/studio/repos');
-    assert.equal(options.method, 'POST');
-    assert.equal(options.headers.Authorization, 'Bearer github-create-token');
-    const { name, ...settings } = JSON.parse(options.body);
+    assert.equal(options?.method, 'POST');
+    assert.equal(new Headers(options?.headers).get('Authorization'), 'Bearer github-create-token');
+    const { name, ...settings } = JSON.parse(String(options?.body));
     assert.match(name, /^space-game-[0-9a-f]{24}$/);
     assert.deepEqual(settings, { private: true, auto_init: true });
     return Response.json({ id: 42, html_url: `https://github.com/studio/${name}`, private: true }, { status: 201 });
@@ -81,7 +83,7 @@ test('project creation provisions a private GitHub repository and stores no toke
   const result = JSON.parse(first.body);
   assert.match(result.repository, /^https:\/\/github\.com\/studio\/space-game-/);
   assert.equal(result.logo, logo);
-  assert.equal(saved.githubRepositoryId, 42);
+  assert.equal(saved?.githubRepositoryId, 42);
   assert.equal('githubRepositoryId' in result, false);
   assert.equal(github.mock.callCount(), 2);
   assert.doesNotMatch(JSON.stringify([saved, first]), /github-create-token|githubToken/);
@@ -90,19 +92,19 @@ test('project creation provisions a private GitHub repository and stores no toke
 /** Simulates GitHub succeeding before the workspace could confirm the project write. */
 test('project creation recovers the repository after an interrupted save', async t => {
   mockGitHubApp(t);
-  let repoUrl;
+  let repoUrl = '';
   let writes = 0;
   t.mock.method(console, 'error', () => {});
-  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async command => {
-    if (command.constructor.name !== 'PutCommand') return {};
+  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: GetCommand | PutCommand) => {
+    if (!(command instanceof PutCommand)) return {};
     if (++writes === 1) throw new Error('Storage unavailable');
-    assert.equal(command.input.Item.repository, repoUrl);
+    assert.equal(command.input.Item?.repository, repoUrl);
     return {};
   });
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    if (url.endsWith('/access_tokens')) return Response.json({ token: 'admin-token' });
-    if (options.method === 'POST') {
-      const repository = `https://github.com/studio/${JSON.parse(options.body).name}`;
+  t.mock.method(globalThis, 'fetch', async (url: Parameters<typeof fetch>[0], options?: RequestInit) => {
+    if (String(url).endsWith('/access_tokens')) return Response.json({ token: 'admin-token' });
+    if (options?.method === 'POST') {
+      const repository = `https://github.com/studio/${JSON.parse(String(options?.body)).name}`;
       if (repoUrl) {
         assert.equal(repository, repoUrl);
         return Response.json({}, { status: 422 });
@@ -121,7 +123,7 @@ test('project creation recovers the repository after an interrupted save', async
 
 /** Ensures a guessed project and ticket ID cannot cross owner partitions. */
 test('build lookup stops at the authenticated owner’s project partition', async t => {
-  const reads = t.mock.method(DynamoDBDocumentClient.prototype, 'send', async command => {
+  const reads = t.mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: GetCommand) => {
     assert.deepEqual(command.input.Key, { pk: 'USER#intruder', sk: `PROJECT#${projectId}` });
     return {};
   });
@@ -132,25 +134,25 @@ test('build lookup stops at the authenticated owner’s project partition', asyn
 
 /** Checks that resubmitting a job ID preserves the original input and leaves tokens out of DynamoDB. */
 test('job submission uses an immutable private snapshot and returns the original build on retry', async t => {
-  let saved;
-  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async command => {
-    if (command.constructor.name === 'PutCommand') {
+  let saved: Record<string, unknown> | undefined;
+  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: GetCommand | PutCommand) => {
+    if (command instanceof PutCommand) {
       saved = command.input.Item;
       return {};
     }
-    const sk = command.input.Key.sk;
+    const sk = String(command.input.Key?.sk);
     if (sk.startsWith('PROJECT#')) return { Item: { id: projectId, name: 'Project', repository: 'https://github.com/example/game', githubRepositoryId: 42 } };
     if (sk.startsWith('TICKET#')) return { Item: { id: ticketId, title: 'Ticket' } };
     return { Item: saved };
   });
-  const uploads = t.mock.method(S3Client.prototype, 'send', async command => {
-    const input = JSON.parse(command.input.Body);
+  const uploads = t.mock.method(S3Client.prototype, 'send', async (command: PutObjectCommand) => {
+    const input = JSON.parse(String(command.input.Body));
     assert.equal(input.prompt, '  First line\nSecond line\n');
     assert.equal(input.agentToken, 'agent-private-value');
     assert.equal('githubToken' in input, false);
     assert.equal(input.githubRepositoryId, 42);
     assert.equal(command.input.IfNoneMatch, '*');
-    assert.match(command.input.Key, /^inputs\/[0-9a-f]{40}\.json$/);
+    assert.match(command.input.Key ?? '', /^inputs\/[0-9a-f]{40}\.json$/);
     return {};
   });
   const path = `/projects/${projectId}/tickets/${ticketId}/jobs`;
@@ -167,12 +169,12 @@ test('job submission uses an immutable private snapshot and returns the original
 /** Verifies the worker receives a write credential scoped to the project's verified repository. */
 test('worker preparation mints a repository-scoped push token', async t => {
   // The worker reads the app secret, then writes only the installation token into the job secret.
-  t.mock.method(SecretsManagerClient.prototype, 'send', async command => {
-    if (command.constructor.name === 'GetSecretValueCommand') {
+  t.mock.method(SecretsManagerClient.prototype, 'send', async (command: GetSecretValueCommand | CreateSecretCommand) => {
+    if (command instanceof GetSecretValueCommand) {
       assert.equal(command.input.SecretId, 'workspace/github-app');
       return { SecretString: appSecret };
     }
-    const job = JSON.parse(command.input.SecretString);
+    const job = JSON.parse(command.input.SecretString ?? '');
     assert.equal(job.githubToken, 'repository-push-token');
     assert.equal('githubRepositoryId' in job, false);
     assert.equal('privateKey' in job, false);
@@ -181,15 +183,15 @@ test('worker preparation mints a repository-scoped push token', async t => {
   t.mock.method(S3Client.prototype, 'send', async () => ({
     Body: { transformToString: async () => JSON.stringify({ repository: 'https://github.com/studio/game', githubRepositoryId: 42 }) },
   }));
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
+  t.mock.method(globalThis, 'fetch', async (url: Parameters<typeof fetch>[0], options?: RequestInit) => {
     assert.equal(url, 'https://api.github.com/app/installations/5678/access_tokens');
-    assert.deepEqual(JSON.parse(options.body), { repository_ids: [42], permissions: { contents: 'write' } });
+    assert.deepEqual(JSON.parse(String(options?.body)), { repository_ids: [42], permissions: { contents: 'write' } });
     return Response.json({ token: 'repository-push-token' });
   });
   t.mock.method(DynamoDBDocumentClient.prototype, 'send', async () => ({}));
-  t.mock.method(ECSClient.prototype, 'send', async command => {
-    if (command.constructor.name === 'DescribeTaskDefinitionCommand') return {};
-    assert.ok(command.input.containerDefinitions[0].secrets.some(binding => binding.name === 'GITHUB_TOKEN'));
+  t.mock.method(ECSClient.prototype, 'send', async (command: DescribeTaskDefinitionCommand | RegisterTaskDefinitionCommand) => {
+    if (command instanceof DescribeTaskDefinitionCommand) return {};
+    assert.ok(command.input.containerDefinitions?.[0]?.secrets?.some(binding => binding.name === 'GITHUB_TOKEN'));
     return { taskDefinition: { taskDefinitionArn: 'task-definition' } };
   });
   assert.deepEqual(await worker({ action: 'prepare', job: { id: 'job-id', pk: 'pk', sk: 'sk' } }),
@@ -198,9 +200,9 @@ test('worker preparation mints a repository-scoped push token', async t => {
 
 /** Verifies stream redelivery can start only the named workflow for that build. */
 test('dispatch is idempotent and sends only job identifiers to Step Functions', async t => {
-  const starts = t.mock.method(SFNClient.prototype, 'send', async command => {
+  const starts = t.mock.method(SFNClient.prototype, 'send', async (command: StartExecutionCommand) => {
     assert.equal(command.input.name, 'job-id');
-    assert.deepEqual(JSON.parse(command.input.input), { pk: 'pk', sk: 'sk', id: 'job-id' });
+    assert.deepEqual(JSON.parse(command.input.input ?? ''), { pk: 'pk', sk: 'sk', id: 'job-id' });
     throw Object.assign(new Error(), { name: 'ExecutionAlreadyExists' });
   });
   await dispatch({ Records: [{ dynamodb: { NewImage: { pk: { S: 'pk' }, sk: { S: 'sk' }, id: { S: 'job-id' } } } }] });
@@ -211,12 +213,12 @@ test('dispatch is idempotent and sends only job identifiers to Step Functions', 
 test('worker leaves a missing executable unavailable and deletes staged credentials', async t => {
   let status;
   let removed = false;
-  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async command => {
-    status = command.input.ExpressionAttributeValues[':status'];
+  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: UpdateCommand) => {
+    status = command.input.ExpressionAttributeValues?.[':status'];
     return {};
   });
-  t.mock.method(S3Client.prototype, 'send', async command => {
-    if (command.constructor.name === 'GetObjectCommand') {
+  t.mock.method(S3Client.prototype, 'send', async (command: GetObjectCommand | DeleteObjectCommand) => {
+    if (command instanceof GetObjectCommand) {
       assert.equal(command.input.Range, 'bytes=0-1');
       throw Object.assign(new Error(), { $metadata: { httpStatusCode: 404 } });
     }
@@ -227,7 +229,7 @@ test('worker leaves a missing executable unavailable and deletes staged credenti
   t.mock.method(ECSClient.prototype, 'send', async () => {
     throw Object.assign(new Error('Unable to describe task definition'), { name: 'ClientException' });
   });
-  const deletes = t.mock.method(SecretsManagerClient.prototype, 'send', async command => {
+  const deletes = t.mock.method(SecretsManagerClient.prototype, 'send', async (command: DeleteSecretCommand) => {
     assert.equal(command.input.SecretId, 'gms/build-id');
     return {};
   });

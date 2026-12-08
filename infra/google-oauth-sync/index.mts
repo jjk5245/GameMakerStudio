@@ -15,7 +15,7 @@ export async function handler() {
   // An incomplete console edit must leave the provider's existing credentials in place.
   let credentials;
   try {
-    credentials = JSON.parse(SecretString);
+    credentials = JSON.parse(SecretString ?? '');
   } catch {
     throw new Error('The Google OAuth secret must contain a JSON object.');
   }
@@ -33,11 +33,11 @@ export async function handler() {
       ProviderDetails: {
         client_id: clientId,
         client_secret: clientSecret,
-        authorize_scopes: process.env.GOOGLE_OAUTH_SCOPES,
+        authorize_scopes: process.env.GOOGLE_OAUTH_SCOPES ?? '',
       },
       AttributeMapping: { email: 'email' },
     }));
   } catch (error) {
-    throw new Error(`Cognito rejected the Google OAuth update (${error.name}).`);
+    throw new Error(`Cognito rejected the Google OAuth update (${error instanceof Error ? error.name : 'Unknown error'}).`);
   }
 }

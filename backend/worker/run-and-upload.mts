@@ -3,8 +3,8 @@ import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 
 /** Runs the existing agent command and propagates its failure to ECS. */
-async function runAgent(command, args, env) {
-  await new Promise((resolve, reject) => {
+async function runAgent(command: string, args: string[], env: NodeJS.ProcessEnv) {
+  await new Promise<void>((resolve, reject) => {
     // Inherit the worker logs and let the child read its prompt and tokens from the environment.
     const child = spawn(command, args, { stdio: 'inherit', env });
     child.once('error', () => reject(new Error('Could not start the agent command.')));
@@ -16,13 +16,15 @@ async function runAgent(command, args, env) {
 }
 
 /** Streams the built executable to the job-specific S3 object. */
-async function uploadExecutable(path, url) {
+async function uploadExecutable(path: string, url: string) {
   const file = await stat(path);
   if (!file.isFile() || file.size < 2) throw new Error('The agent did not produce an executable.');
-  const response = await fetch(url, {
+  // Node accepts a streaming request body when half-duplex mode is set.
+  const upload: RequestInit = {
     method: 'PUT', duplex: 'half', body: createReadStream(path),
     headers: { 'content-length': String(file.size), 'content-type': 'application/octet-stream', 'if-none-match': '*' },
-  });
+  };
+  const response = await fetch(url, upload);
   if (!response.ok) throw new Error(`Artifact upload failed (HTTP ${response.status}).`);
 }
 
@@ -40,6 +42,6 @@ try {
   await main();
 } catch (error) {
   // Omit request URLs, credentials, and raw network error details from worker logs.
-  console.error(error.message.startsWith('Artifact upload failed (HTTP ') ? error.message : 'Agent execution or artifact upload failed.');
+  console.error(error instanceof Error && error.message.startsWith('Artifact upload failed (HTTP ') ? error.message : 'Agent execution or artifact upload failed.');
   process.exitCode = 1;
 }

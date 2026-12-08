@@ -2,19 +2,22 @@ import { createHash } from 'node:crypto';
 import { PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { db, jobPaths, list, read, table } from './data.mjs';
-import { createGitHubRepository } from './github.mjs';
-import { createHandler, field, RequestError, uuid } from './routes.mjs';
+import { db, jobPaths, list, read, table } from './data.ts';
+import { createGitHubRepository } from './github.ts';
+import { field, RequestError, uuid } from './http.ts';
+import { createHandler } from './routers/index.ts';
+import type { RecordKey, RecordValues, RequestBody, WorkspaceRecord } from './types.ts';
 
 const s3 = new S3Client({});
 const bucket = process.env.JOB_BUCKET;
+
 /** Inserts a record only if its key is unused. */
-async function put(item) {
+async function put(item: WorkspaceRecord) {
   await db.send(new PutCommand({ TableName: table, Item: item, ConditionExpression: 'attribute_not_exists(pk)' }));
 }
 
 /** Updates approved properties in place so concurrent edits to other fields survive. */
-async function update(key, values) {
+async function update(key: RecordKey, values: RecordValues) {
   const entries = Object.entries({ ...values, updatedAt: new Date().toISOString() });
   try {
     const { Attributes } = await db.send(new UpdateCommand({
@@ -23,15 +26,15 @@ async function update(key, values) {
       ExpressionAttributeNames: Object.fromEntries(entries.map(([name], i) => [`#f${i}`, name])),
       ExpressionAttributeValues: Object.fromEntries(entries.map(([, value], i) => [`:v${i}`, value])),
     }));
-    return Attributes;
+    return Attributes as WorkspaceRecord | undefined;
   } catch (error) {
-    if (error.name === 'ConditionalCheckFailedException') return undefined;
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') return undefined;
     throw error;
   }
 }
 
 /** Stages a credential-bearing input privately, then queues a build via a DynamoDB stream. */
-async function queueJob(body, owner, pk, project, ticket) {
+async function queueJob(body: RequestBody, owner: string, pk: string, project: WorkspaceRecord, ticket: WorkspaceRecord) {
   const requestId = field(body, 'requestId', 36);
   if (!uuid.test(requestId)) throw new RequestError(400, 'requestId must be a UUID.');
   const id = createHash('sha256').update(JSON.stringify([pk, ticket.id, requestId])).digest('hex').slice(0, 40);
@@ -40,7 +43,7 @@ async function queueJob(body, owner, pk, project, ticket) {
   if (existing) return existing;
 
   // Only projects provisioned by this backend have a verified repository ID for token scoping.
-  if (!Number.isSafeInteger(project.githubRepositoryId) || project.githubRepositoryId < 1) {
+  if (project.githubRepositoryId === undefined || !Number.isSafeInteger(project.githubRepositoryId) || project.githubRepositoryId < 1) {
     throw new RequestError(409, 'This project needs managed GitHub access. Contact your workspace administrator.');
   }
   const input = {
@@ -59,8 +62,9 @@ async function queueJob(body, owner, pk, project, ticket) {
       ContentType: 'application/json', IfNoneMatch: '*',
     }));
   } catch (error) {
-    if (error.$metadata?.httpStatusCode === 409) throw new RequestError(503, 'The job is being queued. Try again.');
-    if (error.$metadata?.httpStatusCode !== 412) throw error;
+    const status = (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode;
+    if (status === 409) throw new RequestError(503, 'The job is being queued. Try again.');
+    if (status !== 412) throw error;
   }
   const createdAt = new Date().toISOString();
   const item = {
@@ -71,26 +75,30 @@ async function queueJob(body, owner, pk, project, ticket) {
     await put(item);
     return item;
   } catch (error) {
-    if (error.name === 'ConditionalCheckFailedException') return read(key);
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+      // A duplicate submission may have committed while this request was staging its input.
+      const saved = await read(key);
+      if (saved) return saved;
+    }
     throw error;
   }
 }
 
 /** Returns up to fifty recent builds belonging to the signed-in user. */
-async function recentBuilds(owner) {
+async function recentBuilds(owner: string) {
   const { Items } = await db.send(new QueryCommand({
     TableName: table, IndexName: 'ByBuildOwner', Limit: 50, ScanIndexForward: false,
     KeyConditionExpression: 'buildOwner = :owner', ExpressionAttributeValues: { ':owner': owner },
   }));
-  return Items;
+  return (Items ?? []) as WorkspaceRecord[];
 }
 
 /** Signs a short-lived download for a build that passed artifact verification. */
-async function download(id) {
-    const command = new GetObjectCommand({
-      Bucket: bucket, Key: jobPaths(id).artifact, ResponseContentDisposition: 'attachment; filename="game.exe"',
-    });
-    return getSignedUrl(s3, command, { expiresIn: 300 });
+async function download(id: string) {
+  const command = new GetObjectCommand({
+    Bucket: bucket, Key: jobPaths(id).artifact, ResponseContentDisposition: 'attachment; filename="game.exe"',
+  });
+  return getSignedUrl(s3, command, { expiresIn: 300 });
 }
 
 // API Gateway supplies the verified Cognito identity to the shared routes.
