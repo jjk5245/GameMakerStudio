@@ -1,0 +1,21 @@
+{
+  "name": "kellettai-game-maker-studio-infra",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "synth": "npm --prefix ../frontend run build && cdk synth",
+    "deploy": "npm --prefix ../frontend run build && cdk deploy"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.215.0",
+    "constructs": "^10.4.2"
+  },
+  "devDependencies": {
+    "aws-cdk": "^2.1029.0",
+    "esbuild": "^0.25.10"
+  },
+  "engines": {
+    "node": "^22.12.0 || >=24"
+  }
+}

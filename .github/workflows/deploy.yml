@@ -1,0 +1,67 @@
+name: Deploy to AWS
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Let an active CloudFormation update finish before starting another deployment.
+concurrency:
+  group: deploy-aws-main
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+            infra/package-lock.json
+
+      # CDK bundles the backend and publishes the frontend as deployment assets.
+      - name: Install dependencies
+        run: |
+          npm ci --prefix backend
+          npm ci --prefix frontend
+          npm ci --prefix infra
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+
+      - name: Deploy CDK stack
+        working-directory: infra
+        shell: bash
+        env:
+          WORKER_REPOSITORY: ${{ vars.WORKER_REPOSITORY }}
+          WORKER_IMAGE: ${{ vars.WORKER_IMAGE }}
+          ALLOW_LOCAL_FRONTEND: ${{ vars.ALLOW_LOCAL_FRONTEND }}
+          GITHUB_APP_SECRET_NAME: ${{ vars.GITHUB_APP_SECRET_NAME }}
+          GOOGLE_OAUTH_SECRET_NAME: ${{ vars.GOOGLE_OAUTH_SECRET_NAME }}
+        run: |
+          : "${WORKER_REPOSITORY:?Set the WORKER_REPOSITORY GitHub Actions variable}"
+          # Pass each CDK context value as one argument, including values with spaces.
+          args=(
+            --require-approval never
+            -c "workerRepository=$WORKER_REPOSITORY"
+            -c "workerImage=${WORKER_IMAGE:-latest}"
+            -c "allowLocalFrontend=${ALLOW_LOCAL_FRONTEND:-false}"
+            -c "githubAppSecretName=${GITHUB_APP_SECRET_NAME:-game-maker-studio/github-app}"
+            -c "googleOAuthSecretName=${GOOGLE_OAUTH_SECRET_NAME:-game-maker-studio/google-oauth}"
+          )
+          npm run deploy -- "${args[@]}"
