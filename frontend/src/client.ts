@@ -1,7 +1,34 @@
 import { UserManager, WebStorageStateStore } from 'oidc-client-ts';
+import type { RequestBody } from './types';
+
+type Method = 'GET' | 'POST' | 'PATCH';
+type WorkspaceRequest = <Result>(path: string, method?: Method, body?: RequestBody) => Promise<Result>;
+
+export interface Session {
+  email?: string;
+  local?: boolean;
+  request: WorkspaceRequest;
+  login?: () => Promise<void>;
+  logout?: () => Promise<void>;
+}
+
+export type WorkspaceSession = Session & { email: string };
+
+interface WorkspaceConfig {
+  mode?: string;
+  token?: string;
+  issuer?: string;
+  clientId?: string;
+  loginDomain?: string;
+}
+
+/** Turns an unexpected rejection into a user-facing message. */
+export function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : 'Something went wrong. Please try again.';
+}
 
 /** Sends a same-origin workspace request and validates the JSON response. */
-async function workspaceRequest(token, path, method = 'GET', body, unauthorizedMessage = 'Your session is no longer authorized. Sign in again to continue.') {
+async function workspaceRequest<Result>(token: string, path: string, method: Method = 'GET', body?: RequestBody, unauthorizedMessage = 'Your session is no longer authorized. Sign in again to continue.') {
   const response = await fetch(`/api${path}`, {
     method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -11,20 +38,22 @@ async function workspaceRequest(token, path, method = 'GET', body, unauthorizedM
   if (response.status === 401) throw new Error(unauthorizedMessage);
   if (!response.ok) throw new Error(result?.message ?? 'The workspace request failed. Try again.');
   if (result === null) throw new Error('The workspace API returned an invalid response.');
-  return result;
+  // Each caller supplies the response type for its endpoint after transport checks pass.
+  return result as Result;
 }
 
 /** Loads workspace configuration and establishes a local or Google-backed Cognito session. */
-export async function connect() {
+export async function connect(): Promise<Session> {
   const response = await fetch('/config.json', { cache: 'no-store' }).catch(() => null);
-  const config = response?.ok ? await response.json().catch(() => null) : null;
+  const config: WorkspaceConfig | null = response?.ok ? await response.json().catch(() => null) : null;
   // Vite removes this development session branch from the production bundle.
   if (import.meta.env.DEV && config?.mode === 'local' && config.token) {
+    const token = config.token;
     return {
       local: true, email: 'Local workspace',
       /** Uses the local API token for this server process. */
-      request(path, method, body) {
-        return workspaceRequest(config.token, path, method, body, 'Reload the local workspace to reconnect.');
+      request<Result>(path: string, method?: Method, body?: RequestBody) {
+        return workspaceRequest<Result>(token, path, method, body, 'Reload the local workspace to reconnect.');
       },
     };
   }
@@ -33,10 +62,11 @@ export async function connect() {
       ? 'Workspace configuration is unavailable. Check WORKSPACE_BACKEND_URL and restart Vite after changing it.'
       : 'The workspace configuration is unavailable.');
   }
+  const { issuer, clientId, loginDomain } = config;
   const home = `${window.location.origin}/`;
   const manager = new UserManager({
-    authority: config.issuer,
-    client_id: config.clientId,
+    authority: issuer,
+    client_id: clientId,
     redirect_uri: home,
     response_type: 'code',
     scope: 'openid email',
@@ -55,19 +85,19 @@ export async function connect() {
   }
 
   /** Refreshes an expired Cognito session before sending a workspace request. */
-  async function request(path, method, body) {
+  async function request<Result>(path: string, method?: Method, body?: RequestBody) {
     let user = await manager.getUser();
-    if (user?.expired) user = await manager.signinSilent().catch(() => undefined);
+    if (user?.expired) user = await manager.signinSilent().catch(() => null);
     if (!user?.access_token) throw new Error('Your session expired. Sign in again to continue.');
-    return workspaceRequest(user.access_token, path, method, body);
+    return workspaceRequest<Result>(user.access_token, path, method, body);
   }
 
   /** Clears the browser session and ends the Cognito managed-login session. */
   async function logout() {
     await manager.removeUser();
-    const domain = new URL(config.loginDomain);
+    const domain = new URL(loginDomain);
     const url = new URL('/logout', domain);
-    url.search = new URLSearchParams({ client_id: config.clientId, logout_uri: home });
+    url.search = new URLSearchParams({ client_id: clientId, logout_uri: home }).toString();
     window.location.assign(url);
   }
 

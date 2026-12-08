@@ -1,6 +1,6 @@
 import { sign } from 'node:crypto';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
-import { RequestError } from './routes.mjs';
+import { RequestError } from './http.ts';
 
 const secrets = new SecretsManagerClient({});
 
@@ -11,7 +11,7 @@ async function appConfig() {
     const raw = secretId
       ? (await secrets.send(new GetSecretValueCommand({ SecretId: secretId }))).SecretString
       : process.env.GITHUB_APP_CONFIG;
-    const { appId, installationId, organization, privateKey } = JSON.parse(raw);
+    const { appId, installationId, organization, privateKey } = JSON.parse(raw ?? '');
     if (/^\d+$/.test(appId) && /^\d+$/.test(installationId)
         && typeof organization === 'string' && /^[a-z\d-]{1,39}$/i.test(organization)
         && typeof privateKey === 'string' && privateKey) {
@@ -24,7 +24,7 @@ async function appConfig() {
 }
 
 /** Calls only the GitHub API and bounds each credential-bearing request. */
-async function github(path, token, body) {
+async function github(path: string, token: string, body?: object) {
   try {
     return await fetch(`https://api.github.com${path}`, {
       headers: {
@@ -43,7 +43,7 @@ async function github(path, token, body) {
 }
 
 /** Signs a short-lived app JWT and exchanges it for an installation token with the requested scope. */
-async function installationToken(config, scope) {
+async function installationToken(config: Awaited<ReturnType<typeof appConfig>>, scope: { permissions: Record<string, 'write'>; repository_ids?: number[] }) {
   const now = Math.floor(Date.now() / 1000);
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
   // Backdate the issued-at time to allow for clock skew between AWS and GitHub.
@@ -56,7 +56,7 @@ async function installationToken(config, scope) {
     throw new RequestError(503, 'Workspace GitHub access is unavailable. Contact your workspace administrator.');
   }
   const response = await github(`/app/installations/${config.installationId}/access_tokens`, `${message}.${signature}`, scope);
-  const result = response.ok ? await response.json().catch(() => null) : null;
+  const result = (response.ok ? await response.json().catch(() => null) : null) as { token?: unknown } | null;
   if (typeof result?.token !== 'string' || !result.token) {
     throw new RequestError(502, 'GitHub could not authorize the workspace. Contact your workspace administrator.');
   }
@@ -64,7 +64,7 @@ async function installationToken(config, scope) {
 }
 
 /** Creates or recovers a private repository under the workspace's configured organization. */
-export async function createGitHubRepository(name) {
+export async function createGitHubRepository(name: string) {
   const config = await appConfig();
   const token = await installationToken(config, { permissions: { administration: 'write' } });
   const repository = `https://github.com/${config.organization}/${name}`;
@@ -74,16 +74,16 @@ export async function createGitHubRepository(name) {
     // The first call may have succeeded before its project record was committed.
     response = await github(`/repos/${config.organization}/${name}`, token);
   }
-  const repo = response.ok ? await response.json().catch(() => null) : null;
+  const repo = (response.ok ? await response.json().catch(() => null) : null) as { private?: unknown; html_url?: unknown; id?: unknown } | null;
   if (repo?.private !== true || typeof repo.html_url !== 'string' || repo.html_url.toLowerCase() !== repository
-      || !Number.isSafeInteger(repo.id) || repo.id < 1) {
+      || typeof repo.id !== 'number' || !Number.isSafeInteger(repo.id) || repo.id < 1) {
     throw new RequestError(502, 'Could not confirm the GitHub repository. Try again.');
   }
   return { repository: repo.html_url, githubRepositoryId: repo.id };
 }
 
 /** Gives one worker permission to clone and push to its project repository. */
-export async function githubPushToken(repositoryId) {
+export async function githubPushToken(repositoryId: number) {
   if (!Number.isSafeInteger(repositoryId) || repositoryId < 1) {
     throw new Error('A verified GitHub repository ID is required.');
   }

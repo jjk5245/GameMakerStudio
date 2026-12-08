@@ -25,9 +25,9 @@ import * as deploy from 'aws-cdk-lib/aws-s3-deployment';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
 
-// Resolve package paths from this file so asset lookup does not depend on the shell directory.
-const backendRoot = fileURLToPath(new URL('../backend/', import.meta.url));
-const frontendDist = fileURLToPath(new URL('../frontend/dist/', import.meta.url));
+// Resolve package paths from dist/app.js so assets are independent of the shell directory.
+const backendRoot = fileURLToPath(new URL('../../backend/', import.meta.url));
+const frontendDist = fileURLToPath(new URL('../../frontend/dist/', import.meta.url));
 const app = new App();
 const stack = new Stack(app, 'KellettAIGameMakerStudio', {
   description: 'KellettAI Game Maker Studio web app and isolated game build jobs',
@@ -55,7 +55,7 @@ if (!Array.isArray(workerCommand) || workerCommand.some(value => typeof value !=
 if (!['X86_64', 'ARM64'].includes(workerArch)) throw new Error('workerArch must be X86_64 or ARM64.');
 
 /** Creates an encrypted, private S3 bucket with transport enforcement. */
-function privateBucket(id, options = {}) {
+function privateBucket(id: string, options: s3.BucketProps = {}) {
   return new s3.Bucket(stack, id, {
     blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL, enforceSSL: true,
     encryption: s3.BucketEncryption.S3_MANAGED, ...options,
@@ -63,9 +63,9 @@ function privateBucket(id, options = {}) {
 }
 
 /** Bundles a Lambda with the SDK versions pinned by the backend package. */
-function nodeFunction(id, entry, environment, timeout = 30) {
+function nodeFunction(id: string, entry: 'api' | 'dispatch' | 'worker', environment: Record<string, string>, timeout = 30) {
   return new NodejsFunction(stack, id, {
-    entry: `${backendRoot}${entry}.mjs`, projectRoot: backendRoot,
+    entry: `${backendRoot}${entry}.ts`, projectRoot: backendRoot,
     depsLockFilePath: `${backendRoot}package-lock.json`, handler: 'handler',
     runtime: lambda.Runtime.NODEJS_22_X, environment, timeout: Duration.seconds(timeout),
     memorySize: 256, bundling: { bundleAwsSDK: true },
@@ -269,7 +269,10 @@ const googleOAuthChanges = new events.Rule(stack, 'GoogleOAuthChanges', {
 });
 googleOAuthChanges.node.addDependency(google);
 const api = new apigw.HttpApi(stack, 'Api');
-api.defaultStage.node.defaultChild.addPropertyOverride('DefaultRouteSettings', { ThrottlingBurstLimit: 40, ThrottlingRateLimit: 20 });
+// Configure throttling on the CloudFormation resource for the default HTTP API stage.
+const defaultStage = api.defaultStage?.node.defaultChild;
+if (!(defaultStage instanceof apigw.CfnStage)) throw new Error('The HTTP API default stage is missing.');
+defaultStage.addPropertyOverride('DefaultRouteSettings', { ThrottlingBurstLimit: 40, ThrottlingRateLimit: 20 });
 const distribution = new cdn.Distribution(stack, 'Distribution', {
   defaultRootObject: 'index.html',
   defaultBehavior: {

@@ -5,15 +5,22 @@
   "type": "module",
   "scripts": {
     "synth": "npm --prefix ../frontend run build && cdk synth",
-    "deploy": "npm --prefix ../frontend run build && cdk deploy"
+    "deploy": "npm --prefix ../frontend run build && cdk deploy",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "app": "npm run build --silent && node dist/app.js"
   },
   "dependencies": {
     "aws-cdk-lib": "^2.215.0",
     "constructs": "^10.4.2"
   },
   "devDependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "^3.1186.0",
+    "@aws-sdk/client-secrets-manager": "^3.1186.0",
+    "@types/node": "^22.20.7",
     "aws-cdk": "^2.1029.0",
-    "esbuild": "^0.25.10"
+    "esbuild": "^0.25.10",
+    "typescript": "^5.9.3"
   },
   "engines": {
     "node": "^22.12.0 || >=24"

@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer } from 'node:http';
-import { createGitHubRepository } from './github.mjs';
-import { createHandler, reply, RequestError } from './routes.mjs';
+import { createGitHubRepository } from './github.ts';
+import { createHandler } from './routers/index.ts';
+import { reply, RequestError } from './http.ts';
+
+import type { RecordKey, WorkspaceRecord } from './types.ts';
 
 const host = '127.0.0.1';
 const port = Number(process.env.PORT ?? 3001);
@@ -13,17 +17,17 @@ const frontendOrigin = 'http://localhost:5173';
 const allowedHosts = new Set([`${host}:${port}`, `localhost:${port}`]);
 const allowedOrigins = new Set([origin, localOrigin, frontendOrigin]);
 const token = randomUUID();
-const records = new Map();
+const records = new Map<string, WorkspaceRecord>();
 // Base64 project logos can exceed 64 KiB after adding the rest of the form.
 const maxBodyBytes = 72 * 1024;
 
 /** Keys records by both parts of the production primary key. */
-function recordKey({ pk, sk }) {
+function recordKey({ pk, sk }: RecordKey) {
   return JSON.stringify([pk, sk]);
 }
 
 /** Reports unavailable worker operations before any credentials are stored or forwarded. */
-function requireCloudWorker() {
+function requireCloudWorker(): never {
   throw new RequestError(501, 'Agent builds require the deployed AWS backend.');
 }
 
@@ -61,8 +65,8 @@ const handleApi = createHandler({
 }, createGitHubRepository);
 
 /** Reads a bounded body while leaving the socket open for a 413 response. */
-async function readBody(request) {
-  const chunks = [];
+async function readBody(request: IncomingMessage) {
+  const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
@@ -76,13 +80,13 @@ async function readBody(request) {
 }
 
 /** Accepts local requests and supplies a fixed development identity to the shared API. */
-async function handleRequest(request) {
+async function handleRequest(request: IncomingMessage) {
   // Reject public hostnames even when DNS points them at loopback.
-  if (!allowedHosts.has(request.headers.host)
+  if (!allowedHosts.has(request.headers.host ?? '')
       || (request.headers.origin && !allowedOrigins.has(request.headers.origin))) {
     return reply(403, { message: 'This server is for local development.' });
   }
-  const path = request.url.split('?', 1)[0];
+  const path = (request.url ?? '').split('?', 1)[0];
   if (path === '/config.json' && request.method === 'GET') {
     return reply(200, { mode: 'local', token });
   }
@@ -100,7 +104,7 @@ async function handleRequest(request) {
 }
 
 /** Adapts shared JSON responses and local request errors to Node HTTP. */
-async function serve(request, response) {
+async function serve(request: IncomingMessage, response: ServerResponse) {
   let result;
   try {
     result = await handleRequest(request);

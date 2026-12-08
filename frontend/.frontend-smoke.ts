@@ -5,17 +5,20 @@ import { createServer as httpServer } from 'node:http';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as wait } from 'node:timers/promises';
+import type { AddressInfo } from 'node:net';
+import type { Build, Feature, Project, Ticket } from './src/types.ts';
 import { createServer } from 'vite';
 
-const objects = { projects: [], tickets: [], features: [], builds: [] };
-const calls = [];
+const objects: { projects: Project[]; tickets: Ticket[]; features: Feature[]; builds: Build[] } = { projects: [], tickets: [], features: [], builds: [] };
+const calls: [string | undefined, string, string | undefined][] = [];
 let failBuilds = true;
 const clientId = 'test-client';
 
 /** Supplies a temporary backend and verifies forwarded authentication. */
 const backend = httpServer(async (req, res) => {
-  let result;
-  const path = new URL(req.url, issuer).pathname;
+  let result: unknown;
+  const url = req.url ?? '';
+  const path = new URL(url, issuer).pathname;
   if (path === '/config.json') result = { issuer, clientId, loginDomain: issuer };
   // Stub Cognito discovery and capture the outbound authorization URL locally.
   else if (path === '/.well-known/openid-configuration') {
@@ -27,12 +30,12 @@ const backend = httpServer(async (req, res) => {
     res.end('<!doctype html><link rel="icon" href="data:,"><title>Mock Cognito authorization</title>');
     return;
   } else {
-    calls.push([req.method, req.url, req.headers.authorization]);
+    calls.push([req.method, url, req.headers.authorization]);
     if (req.headers.authorization !== 'Bearer test-token') res.statusCode = 401;
     else if (req.method === 'GET') {
-      if (req.url === '/api/projects') result = objects.projects;
-      if (req.url === '/api/projects/project') result = { project: objects.projects[0], tickets: objects.tickets, features: objects.features };
-      if (req.url === '/api/builds') {
+      if (url === '/api/projects') result = objects.projects;
+      if (url === '/api/projects/project') result = { project: objects.projects[0], tickets: objects.tickets, features: objects.features };
+      if (url === '/api/builds') {
         if (failBuilds) { res.statusCode = 503; result = { message: 'Build backend unavailable' }; }
         else result = objects.builds;
       }
@@ -41,29 +44,33 @@ const backend = httpServer(async (req, res) => {
       for await (const chunk of req) raw += chunk;
       const fields = JSON.parse(raw);
       const createdAt = new Date().toISOString();
-      if (req.url === '/api/projects') {
+      if (url === '/api/projects') {
         // Mirror the API contract and check the form uploads an encoded logo.
         assert.equal('githubToken' in fields, false);
         assert.match(fields.requestId, /^[a-f0-9-]{36}$/);
         assert.equal('repository' in fields, false);
         assert.match(fields.logo, /^data:image\/(webp|png);base64,/);
         const { requestId, ...project } = fields;
-        result = { ...project, repository: 'https://github.com/org/game', id: 'project', createdAt };
-        objects.projects.push(result);
+        const record: Project = { ...project, repository: 'https://github.com/org/game', id: 'project', createdAt };
+        objects.projects.push(record);
+        result = record;
       }
-      if (req.url.endsWith('/features')) {
-        result = { ...fields, id: 'feature', createdAt };
-        objects.features.push(result);
+      if (url.endsWith('/features')) {
+        const record: Feature = { ...fields, id: 'feature', createdAt };
+        objects.features.push(record);
+        result = record;
       }
-      if (req.url.endsWith('/tickets')) {
-        result = { ...fields, id: 'ticket', createdAt };
-        objects.tickets.push(result);
+      if (url.endsWith('/tickets')) {
+        const record: Ticket = { ...fields, id: 'ticket', createdAt };
+        objects.tickets.push(record);
+        result = record;
       }
-      if (req.url.endsWith('/jobs')) {
+      if (url.endsWith('/jobs')) {
         assert.match(fields.requestId, /^[a-f0-9-]{36}$/);
         assert.equal('githubToken' in fields, false);
-        result = { id: 'job', status: 'queued', ticketTitle: objects.tickets[0].title, projectName: objects.projects[0].name, createdAt };
-        objects.builds.push(result);
+        const record: Build = { id: 'job', projectId: 'project', ticketId: 'ticket', status: 'queued', ticketTitle: objects.tickets[0].title, projectName: objects.projects[0].name, createdAt };
+        objects.builds.push(record);
+        result = record;
       }
     }
   }
@@ -72,7 +79,7 @@ const backend = httpServer(async (req, res) => {
 });
 
 /** Waits for the browser or UI to reach an observable condition. */
-async function until(fn) {
+async function until<Value>(fn: () => Value | Promise<Value>) {
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     const value = await fn();
@@ -82,56 +89,78 @@ async function until(fn) {
   throw new Error('Timed out waiting for ' + fn.toString());
 }
 
-await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
-const issuer = 'http://127.0.0.1:' + backend.address().port;
+await new Promise<void>(resolve => backend.listen(0, '127.0.0.1', resolve));
+const issuer = 'http://127.0.0.1:' + (backend.address() as AddressInfo).port;
 process.env.WORKSPACE_BACKEND_URL = issuer;
 // Use the next available port if the developer already has Vite running.
 const vite = await createServer({ server: { strictPort: false } });
 await vite.listen();
 const profileRoot = await realpath(tmpdir());
 const profile = await mkdtemp(join(profileRoot, 'gms-smoke-'));
+const localUrl = vite.resolvedUrls?.local[0];
+if (!localUrl) throw new Error('Vite did not open a local port.');
 const chrome = spawn('C:/Program Files/Google/Chrome/Application/chrome.exe', [
   '--headless', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--no-first-run', '--disable-background-networking', 'about:blank',
 ], { windowsHide: true, stdio: 'ignore' });
-let ws;
-const errors = [];
+// DevTools replies correlate by ID. Runtime events report browser exceptions separately.
+interface DevToolsValue {
+  value?: unknown;
+  description?: string;
+}
+
+interface Evaluation {
+  result: DevToolsValue;
+  exceptionDetails?: { exception?: DevToolsValue; text: string };
+}
+
+type DevToolsMessage =
+  | { id: number; error?: { message: string }; result: unknown }
+  | { method: 'Runtime.exceptionThrown'; params: { exceptionDetails: Evaluation['exceptionDetails'] } }
+  | { method: 'Runtime.consoleAPICalled'; params: { type: string; args: DevToolsValue[] } };
+
+let ws: WebSocket | undefined;
+const errors: (string | undefined)[] = [];
 try {
   const debugging = await until(() => readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => ''));
-  const targets = await (await fetch('http://127.0.0.1:' + debugging.split('\n')[0] + '/json/list')).json();
-  ws = new WebSocket(targets.find(item => item.type === 'page').webSocketDebuggerUrl);
-  await new Promise(resolve => ws.addEventListener('open', resolve, { once: true }));
+  const targets: { type: string; webSocketDebuggerUrl: string }[] =
+    await (await fetch('http://127.0.0.1:' + debugging.split('\n')[0] + '/json/list')).json();
+  const page = targets.find(item => item.type === 'page');
+  if (!page) throw new Error('Chrome did not open a page target.');
+  const socket = new WebSocket(page.webSocketDebuggerUrl);
+  ws = socket;
+  await new Promise<void>(resolve => socket.addEventListener('open', () => resolve(), { once: true }));
   let id = 0;
-  const pending = new Map();
-  ws.addEventListener('message', event => {
-    const data = JSON.parse(event.data);
-    if (data.id) pending.get(data.id)?.(data);
-    if (data.method === 'Runtime.exceptionThrown') errors.push(data.params.exceptionDetails.exception?.description);
-    if (data.method === 'Runtime.consoleAPICalled' && data.params.type === 'error') errors.push(data.params.args.map(arg => arg.value ?? arg.description).join(' '));
+  const pending = new Map<number, (message: Extract<DevToolsMessage, { id: number }>) => void>();
+  socket.addEventListener('message', event => {
+    const data: DevToolsMessage = JSON.parse(String(event.data));
+    if ('id' in data) pending.get(data.id)?.(data);
+    else if (data.method === 'Runtime.exceptionThrown') errors.push(data.params.exceptionDetails?.exception?.description);
+    else if (data.method === 'Runtime.consoleAPICalled' && data.params.type === 'error') errors.push(data.params.args.map(arg => arg.value ?? arg.description).join(' '));
   });
   /** Sends a Chrome DevTools command and resolves its matching reply. */
-  function send(method, params = {}) {
+  function send<Result = unknown>(method: string, params: object = {}) {
     const index = ++id;
-    return new Promise((resolve, reject) => {
+    return new Promise<Result>((resolve, reject) => {
       pending.set(index, message => {
         pending.delete(index);
         if (message.error) reject(new Error(message.error.message));
-        else resolve(message.result);
+        else resolve(message.result as Result);
       });
-      ws.send(JSON.stringify({ id: index, method, params }));
+      socket.send(JSON.stringify({ id: index, method, params }));
     });
   }
   /** Runs a page expression and surfaces any browser exception. */
-  async function evaluate(expression) {
-    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+  async function evaluate<Value = unknown>(expression: string) {
+    const { result, exceptionDetails } = await send<Evaluation>('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-    return result.value;
+    return result.value as Value;
   }
   /** Waits until the requested text is visible. */
-  async function has(text) {
+  async function has(text: string) {
     await until(() => evaluate('document.body.innerText.includes(' + JSON.stringify(text) + ')').catch(() => false));
   }
   /** Activates a visible control with the given text. */
-  async function click(text, selector = 'button,[role="button"],[role="tab"]') {
+  async function click(text: string, selector = 'button,[role="button"],[role="tab"]') {
     await until(() => evaluate(`(() => {
       const node = [...document.querySelectorAll(${JSON.stringify(selector)})]
         .find(item => item.getClientRects().length && item.textContent.trim() === ${JSON.stringify(text)});
@@ -140,7 +169,7 @@ try {
     })()`));
   }
   /** Sets an editor field through its native setter and dispatches the input event. */
-  async function fill(name, value) {
+  async function fill(name: string, value: string) {
     await evaluate(`(() => {
       const field = document.querySelector('[name="${name}"]');
       const proto = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -150,18 +179,18 @@ try {
   }
   await send('Runtime.enable');
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-  await send('Page.navigate', { url: vite.resolvedUrls.local[0] });
+  await send('Page.navigate', { url: localUrl });
   await has('Sign in with Google');
   assert.equal(calls.length, 0);
   await click('Sign in with Google');
   const redirect = new URL(await until(async () => {
-    const url = await evaluate('location.href').catch(() => '');
-    return url.startsWith(`${issuer}/oauth2/authorize?`) && url;
+    const url = await evaluate<string>('location.href').catch(() => '');
+    return url.startsWith(`${issuer}/oauth2/authorize?`) ? url : '';
   }));
   assert.equal(redirect.searchParams.get('identity_provider'), 'Google');
-  assert.equal(redirect.searchParams.get('redirect_uri'), vite.resolvedUrls.local[0]);
+  assert.equal(redirect.searchParams.get('redirect_uri'), localUrl);
   assert.equal(redirect.searchParams.get('code_challenge_method'), 'S256');
-  await send('Page.navigate', { url: vite.resolvedUrls.local[0] });
+  await send('Page.navigate', { url: localUrl });
   await has('Sign in with Google');
   // Seed only this test browser's session so the API exercise can run without an AWS account.
   await evaluate(`sessionStorage.setItem(${JSON.stringify(`oidc.user:${issuer}:${clientId}`)}, ${JSON.stringify(JSON.stringify({

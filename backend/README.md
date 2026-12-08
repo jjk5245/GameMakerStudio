@@ -13,7 +13,7 @@ The API listens at `http://127.0.0.1:3001`. Use `npm start` to run without file 
 
 Follow the [frontend local setup](../frontend/README.md#run-with-the-local-backend) to open the local workspace. It uses an automatic development session and supports creating and editing projects, features, and tickets. Data is stored in memory and resets when the backend restarts. Agent builds and executable downloads require the deployed AWS backend.
 
-Run `npm test` for the backend unit tests. The tests mock AWS SDK calls and run without AWS credentials.
+Run `npm run typecheck` for the TypeScript check and `npm test` for the backend unit tests. The tests mock AWS SDK calls and run without AWS credentials.
 
 ## Create a project
 
@@ -43,10 +43,10 @@ CDK references an existing private Amazon ECR repository in the deployment accou
 
 After your existing runner produces the executable, upload the raw file with an HTTP `PUT` using `If-None-Match: *`, then exit zero. Leave a nonzero exit code if the build or upload fails. Keep credentials and the signed URL out of the worker’s logs. ECS resolves the per-run environment values from Secrets Manager at startup. [AWS ECS environment secret reference](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/secrets-envvar-secrets-manager.html)
 
-For an image with Node.js 20+ and a command that writes a local file, copy the [optional upload adapter](worker/run-and-upload.mjs) into that image. For example, in the existing Dockerfile:
+For an image with Node.js 20+ and a command that writes a local file, run `npm run build` in `backend/` and copy the compiled module from the [optional upload adapter](worker/run-and-upload.mts) into the image. For example, in the existing Dockerfile:
 
 ```dockerfile
-COPY worker/run-and-upload.mjs /app/run-and-upload.mjs
+COPY dist/worker/run-and-upload.mjs /app/run-and-upload.mjs
 ENV GAME_EXE_PATH=/app/out/game.exe
 ENTRYPOINT ["node", "/app/run-and-upload.mjs", "/app/bin/run-agent"]
 ```

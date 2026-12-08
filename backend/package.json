@@ -4,9 +4,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --watch local.mjs",
-    "start": "node local.mjs",
-    "test": "node --test"
+    "dev": "node --experimental-strip-types --watch local.ts",
+    "start": "node --experimental-strip-types local.ts",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.900.0",
@@ -19,5 +21,9 @@
   },
   "engines": {
     "node": "^22.12.0 || >=24"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
   }
 }
